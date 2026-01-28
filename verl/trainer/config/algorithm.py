@@ -612,3 +612,7 @@ class AlgoConfig(BaseConfig):
     # Rollout Correction: corrects off-policy issues (policy mismatch, model staleness, distribution shifts)
     # Set to None to disable, use RolloutCorrectionConfig presets (e.g., .tis(), .mis()), or pass dict
     rollout_correction: Optional[RolloutCorrectionConfig] = None
+    # JSPO (James-Stein Policy Optimization) settings
+    # js_smooth_coef: Smoothing coefficient for JSPO++ EMA (0.0 = no smoothing, higher = more smoothing)
+    # Typical values: 0.0 (JSPO), 0.95-0.99 (JSPO++)
+    js_smooth_coef: float = 0.0

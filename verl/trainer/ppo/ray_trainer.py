@@ -30,7 +30,7 @@ from typing import Any, Optional
 import numpy as np
 import ray
 import torch
-from omegaconf import OmegaConf, open_dict
+from omegaconf import DictConfig, OmegaConf, open_dict
 from torch.utils.data import Dataset, Sampler
 from torchdata.stateful_dataloader import StatefulDataLoader
 from tqdm import tqdm
@@ -192,6 +192,7 @@ def compute_advantage(
     num_repeat: int = 1,
     norm_adv_by_std_in_grpo: bool = True,
     config: Optional[AlgoConfig] = None,
+    global_config: Optional[DictConfig] = None,
 ) -> DataProto:
     """Compute advantage estimates for policy optimization.
 
@@ -245,6 +246,30 @@ def compute_advantage(
         )
         data.batch["advantages"] = advantages
         data.batch["returns"] = returns
+    elif adv_estimator in (AdvantageEstimator.JSPO, AdvantageEstimator.JSPO_PLUS_PLUS):
+        # Handle JSPO and JSPO++ advantage estimators
+        adv_estimator_fn = core_algos.get_adv_estimator_fn(adv_estimator)
+        adv_kwargs = {
+            "token_level_rewards": data.batch["token_level_rewards"],
+            "response_mask": data.batch["response_mask"],
+            "config": config,
+        }
+        if "uid" in data.non_tensor_batch:  # optional
+            adv_kwargs["index"] = data.non_tensor_batch["uid"]
+        if "reward_baselines" in data.batch:  # optional
+            adv_kwargs["reward_baselines"] = data.batch["reward_baselines"]
+        # Add js_smooth_coef for JSPO++
+        if global_config is not None:
+            js_smooth_coef = global_config.algorithm.get("js_smooth_coef", 0.0)
+            adv_kwargs["js_smooth_coef"] = js_smooth_coef
+
+        # calculate advantage estimator - JSPO returns additional metrics
+        advantages, returns, js_lambda, v_square, s_square = adv_estimator_fn(**adv_kwargs)
+        data.batch["advantages"] = advantages
+        data.batch["returns"] = returns
+        data.batch["js_lambda"] = js_lambda
+        data.batch["v_square"] = v_square
+        data.batch["s_square"] = s_square
     else:
         # handle all other adv estimator type other than GAE and GRPO
         adv_estimator_fn = core_algos.get_adv_estimator_fn(adv_estimator)
@@ -1618,7 +1643,21 @@ class RayPPOTrainer:
                             num_repeat=self.config.actor_rollout_ref.rollout.n,
                             norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
                             config=self.config.algorithm,
+                            global_config=self.config,
                         )
+
+                        # Log JSPO-specific metrics
+                        if self.config.algorithm.adv_estimator in (
+                            AdvantageEstimator.JSPO,
+                            AdvantageEstimator.JSPO_PLUS_PLUS,
+                        ):
+                            # Log JSPO trace metrics
+                            if "v_square" in batch.batch:
+                                metrics["trace/v_square"] = torch.mean(batch.batch["v_square"]).item()
+                            if "s_square" in batch.batch:
+                                metrics["trace/s_square"] = torch.mean(batch.batch["s_square"]).item()
+                            if "js_lambda" in batch.batch:
+                                metrics["trace/js_lambda"] = torch.mean(batch.batch["js_lambda"]).item()
 
                     # update critic
                     if self.use_critic:

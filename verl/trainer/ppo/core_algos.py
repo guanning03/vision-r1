@@ -20,12 +20,14 @@ implement PPO-like algorithms.
 
 __all__ = ["register_adv_est", "get_adv_estimator_fn", "AdvantageEstimator"]
 
+import math
 from collections import defaultdict
 from enum import Enum
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 import torch
+from einops import rearrange
 from omegaconf import DictConfig
 
 import verl.utils.torch_functional as verl_F
@@ -107,6 +109,8 @@ class AdvantageEstimator(str, Enum):
     GRPO_VECTORIZED = "grpo_vectorized"
     OPTIMAL_TOKEN_BASELINE = "optimal_token_baseline"
     TIR_OPTIMAL_TOKEN_BASELINE = "tir_optimal_token_baseline"
+    JSPO = "jspo"
+    JSPO_PLUS_PLUS = "jspo_plus_plus"
 
 
 ADV_ESTIMATOR_REGISTRY: dict[str, Any] = {}
@@ -2198,3 +2202,253 @@ def compute_policy_loss_bypass_mode(
     pg_metrics.update(rollout_metrics)
 
     return pg_loss, pg_metrics
+
+
+# ============================================================================
+# JSPO (James-Stein Policy Optimization) Implementation
+# Based on https://arxiv.org/abs/2402.14740 (modified with JS shrinkage)
+# ============================================================================
+
+def _wandb_tw_ema(data: Sequence[float], coef: float = 0.99) -> float:
+    """
+    Time-weighted exponential moving average matching wandb's smoothing behavior.
+    
+    Args:
+        data: Sequence of values to smooth
+        coef: Smoothing coefficient (higher = more smoothing)
+    
+    Returns:
+        Smoothed value
+    """
+    _VIEWPORT_SCALE_FULL = 1642.65
+    n = len(data)
+    if n == 0:
+        return float("nan")
+    w = min(math.sqrt(max(0.0, float(coef))), 0.999)
+    last_y = 0.0
+    debias = 0.0
+    for i, y in enumerate(data, start=1):
+        if i == 1:
+            sw_adj = 1.0
+        else:
+            change_in_x = _VIEWPORT_SCALE_FULL / (i - 1)
+            sw_adj = w ** change_in_x
+
+        last_y = last_y * sw_adj + float(y)
+        debias = debias * sw_adj + 1.0
+    return last_y / debias if debias else float("nan")
+
+
+# Global state for JSPO++ smoothing
+_historical_js_lambda: list[float] = []
+_historical_batch_mean: list[float] = []
+
+
+def reset_jspo_history():
+    """Reset the global JSPO++ history. Call this at the start of training."""
+    global _historical_js_lambda, _historical_batch_mean
+    _historical_js_lambda = []
+    _historical_batch_mean = []
+
+
+@register_adv_est(AdvantageEstimator.JSPO)
+def compute_jspo_outcome_advantage(
+    token_level_rewards: torch.Tensor,
+    response_mask: torch.Tensor,
+    index: np.ndarray,
+    epsilon: float = 1e-6,
+    config: Optional[AlgoConfig] = None,
+    **kwargs,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Compute advantage using James-Stein shrinkage estimator on RLOO,
+    based on https://arxiv.org/abs/2402.14740 (modified with JS shrinkage).
+    
+    Modified version: For each question, compute s, v, js_lambda using only 
+    the remaining [n-1, m] samples (excluding the current sample).
+
+    Args:
+        token_level_rewards: (torch.Tensor) shape: (bs, response_length)
+        response_mask: (torch.Tensor) shape: (bs, response_length)
+        index: (np.ndarray) group ids, same prompts should share an index
+        config: (AlgoConfig) algorithm config, optional
+        epsilon: (float) small constant to prevent division by zero
+
+    Returns:
+        advantage: (torch.Tensor) shape: (bs, response_length)
+        returns: (torch.Tensor) shape: (bs, response_length)
+        js_lambda: (torch.Tensor) shape: (bs,), James-Stein shrinkage factor for each sample
+        v_square: (torch.Tensor) shape: (bs,), variance component for each sample
+        s_square: (torch.Tensor) shape: (bs,), bias component for each sample
+    """
+    scores = token_level_rewards.sum(dim=-1)
+
+    with torch.no_grad():
+        bsz = scores.shape[0]
+        unique_ids = np.unique(index)
+        m = bsz // len(unique_ids)  # responses per prompt
+        n = len(unique_ids)         # number of prompts
+        assert m >= 2, "Found less than 2 responses per prompt group."
+
+        P = rearrange(scores, "(n m) -> n m", n=n)  # reshape to (n_prompts, m_responses)
+
+        # Initialize tensors for per-sample statistics
+        js_lambda_per_sample = torch.zeros(bsz, device=scores.device, dtype=scores.dtype)
+        v_square_per_sample = torch.zeros(bsz, device=scores.device, dtype=scores.dtype)
+        s_square_per_sample = torch.zeros(bsz, device=scores.device, dtype=scores.dtype)
+
+        # For each sample, compute statistics using other questions only
+        for i in range(bsz):
+            # Find which prompt group this sample belongs to
+            prompt_idx = i // m
+
+            # Create mask to exclude current question group entirely
+            other_questions_mask = torch.ones(n, m, dtype=torch.bool, device=P.device)
+            other_questions_mask[prompt_idx, :] = False  # Exclude entire current question group
+
+            # Get samples from other questions only
+            other_questions_samples = P[other_questions_mask]
+
+            if other_questions_samples.numel() == 0:
+                # Fallback to original computation if no other questions
+                prompt_mean = torch.mean(P, dim=1)
+                batch_mean = torch.mean(P)
+                prompt_var = torch.var(P, dim=1, unbiased=True) / m
+                v_square = torch.mean(prompt_var)
+                s_square = torch.mean((prompt_mean - batch_mean) ** 2)
+            else:
+                # Compute statistics on other questions only
+                other_questions_prompt_means = []
+                other_questions_prompt_vars = []
+
+                for p_idx in range(n):
+                    if p_idx != prompt_idx:  # Only use other questions
+                        prompt_data = P[p_idx]
+                        other_questions_prompt_means.append(prompt_data.mean())
+                        if m > 1:
+                            other_questions_prompt_vars.append(prompt_data.var(unbiased=True) / m)
+                        else:
+                            other_questions_prompt_vars.append(torch.tensor(0.0, device=P.device))
+
+                if other_questions_prompt_means:
+                    other_questions_prompt_means = torch.stack(other_questions_prompt_means)
+                    other_questions_prompt_vars = torch.stack(other_questions_prompt_vars)
+                    batch_mean = other_questions_prompt_means.mean()
+                    v_square = other_questions_prompt_vars.mean()
+                    s_square = ((other_questions_prompt_means - batch_mean) ** 2).mean()
+                else:
+                    # Fallback
+                    batch_mean = other_questions_samples.mean()
+                    v_square = torch.tensor(0.0, device=P.device)
+                    s_square = torch.tensor(0.0, device=P.device)
+
+            # Compute James-Stein lambda for this sample
+            js_lambda_per_sample[i] = v_square / (v_square + s_square + epsilon)
+            v_square_per_sample[i] = v_square
+            s_square_per_sample[i] = s_square
+
+        # Compute RLOO baseline (same as original)
+        rloo_baseline = (torch.sum(P, dim=1, keepdim=True) - P) / (m - 1)
+
+        # Compute JS baseline using per-sample lambda
+        js_lambda_expanded = js_lambda_per_sample.reshape(n, m)
+
+        # Compute leave-one-question-out batch mean for each sample
+        batch_mean_per_sample = torch.zeros_like(js_lambda_per_sample)
+        for i in range(bsz):
+            prompt_idx = i // m
+            # Create mask to exclude current question group
+            other_questions_mask = torch.ones(n, m, dtype=torch.bool, device=P.device)
+            other_questions_mask[prompt_idx, :] = False
+            other_questions_samples = P[other_questions_mask]
+            batch_mean_per_sample[i] = other_questions_samples.mean()
+
+        batch_mean_expanded = batch_mean_per_sample.reshape(n, m)
+        js_baseline = rloo_baseline * (1 - js_lambda_expanded) + batch_mean_expanded * js_lambda_expanded
+
+        js_baseline = js_baseline.flatten()
+        advantage = scores - js_baseline
+        advantage = advantage.unsqueeze(-1) * response_mask
+
+    return advantage, advantage, js_lambda_per_sample, v_square_per_sample, s_square_per_sample
+
+
+@register_adv_est(AdvantageEstimator.JSPO_PLUS_PLUS)
+def compute_jspo_plus_plus_outcome_advantage(
+    token_level_rewards: torch.Tensor,
+    response_mask: torch.Tensor,
+    index: np.ndarray,
+    epsilon: float = 1e-6,
+    config: Optional[AlgoConfig] = None,
+    **kwargs,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Compute advantage using James-Stein shrinkage estimator with smoothing (JSPO++).
+    
+    This version uses exponential moving average smoothing on js_lambda and batch_mean
+    across training steps for more stable estimation.
+
+    Args:
+        token_level_rewards: (torch.Tensor) shape: (bs, response_length)
+        response_mask: (torch.Tensor) shape: (bs, response_length)
+        index: (np.ndarray) group ids, same prompts should share an index
+        config: (AlgoConfig) algorithm config, optional
+        epsilon: (float) small constant to prevent division by zero
+        js_smooth_coef: (float) smoothing coefficient for EMA (0.0 = no smoothing)
+
+    Returns:
+        advantage: (torch.Tensor) shape: (bs, response_length)
+        returns: (torch.Tensor) shape: (bs, response_length)
+        js_lambda: (torch.Tensor) shape: (bs,), James-Stein shrinkage factor
+        v_square: (torch.Tensor) shape: (bs,), variance component
+        s_square: (torch.Tensor) shape: (bs,), bias component
+    """
+    global _historical_js_lambda, _historical_batch_mean
+
+    scores = token_level_rewards.sum(dim=-1)
+    js_smooth_coef: float = kwargs.get("js_smooth_coef", 0.0)
+
+    with torch.no_grad():
+        bsz = scores.shape[0]
+        unique_ids = np.unique(index)
+        m = bsz // len(unique_ids)
+        n = len(unique_ids)
+        assert m >= 2, "Found less than 2 responses per prompt group."
+
+        P = rearrange(scores, "(n m) -> n m", n=n)
+
+        prompt_mean = torch.mean(P, dim=1)
+        batch_mean = torch.mean(P)
+        prompt_var = torch.var(P, dim=1, unbiased=True) / m
+        v_square = torch.mean(prompt_var)
+        s_square = torch.mean((prompt_mean - batch_mean) ** 2)
+
+        current_js_lambda = v_square / (v_square + s_square + epsilon)
+
+        # Record raw values (before smoothing)
+        _historical_js_lambda.append(current_js_lambda.item())
+        _historical_batch_mean.append(batch_mean.item())
+
+        # Apply smoothing if enabled
+        if js_smooth_coef > 0.0:
+            sm_lambda = _wandb_tw_ema(data=_historical_js_lambda, coef=js_smooth_coef)
+            js_lambda = torch.tensor(sm_lambda, device=current_js_lambda.device, dtype=current_js_lambda.dtype)
+
+            sm_batch = _wandb_tw_ema(data=_historical_batch_mean, coef=js_smooth_coef)
+            batch_mean = torch.tensor(sm_batch, device=batch_mean.device, dtype=batch_mean.dtype)
+        else:
+            js_lambda = current_js_lambda
+
+        # RLOO + JS baseline
+        rloo_baseline = (torch.sum(P, dim=1, keepdim=True) - P) / (m - 1)
+        js_baseline = rloo_baseline * (1.0 - js_lambda) + batch_mean * js_lambda
+
+        js_baseline = js_baseline.flatten()
+        advantage = scores - js_baseline
+        advantage = advantage.unsqueeze(-1) * response_mask
+
+    js_lambda = js_lambda.expand(scores.shape)
+    v_square = v_square.expand(scores.shape)
+    s_square = s_square.expand(scores.shape)
+
+    return advantage, advantage, js_lambda, v_square, s_square

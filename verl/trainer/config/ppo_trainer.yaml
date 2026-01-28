@@ -119,11 +119,16 @@ algorithm:
     # Power used for weight scaling in "pow" method
     weight_pow: 2.0
 
+  # JSPO (James-Stein Policy Optimization) settings
+  # Smoothing coefficient for JSPO++ EMA (0.0 = no smoothing, higher = more smoothing)
+  # Typical values: 0.0 (JSPO), 0.95-0.99 (JSPO++)
+  js_smooth_coef: 0.0
+
 # config for the trainer
 trainer:
 
   # Whether to balance batch sizes across distributed workers
-  balance_batch: True
+  balance_batch: False
 
   # Number of epochs in training
   total_epochs: 30
